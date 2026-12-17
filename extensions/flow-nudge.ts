@@ -272,14 +272,16 @@ export function flowNudge(pi: ExtensionAPI, read: typeof readNext): void {
 		}
 	});
 
-	pi.on("session_stop", (event, ctx) => {
+	pi.on("session_stop", (_event, ctx) => {
 		if ((!state.id && !state.subject) || ctx.agent?.kind === "sub") return undefined;
 		// The user's latest message (not the one that started the work) asks to stop or pause: their call,
 		// never nudged back into work. The nudge text offers `contrib pause` for the next stop.
 		const last = userTexts.length > 1 ? userTexts[userTexts.length - 1] : "";
 		if (last.length < 400 && STOP_ASK.test(last)) return undefined;
 		try {
-			const next = stepFor(state, state.id ? read(ctx.cwd, event.session_id) : null);
+			// Match bash's PI_SESSION_ID even when the provider session changes after /fresh.
+			const session = ctx.sessionManager.getSessionId();
+			const next = stepFor(state, state.id ? read(ctx.cwd, session) : null);
 			if (!next) return undefined;
 			const key = take(state, next);
 			if (!key) {
@@ -287,7 +289,7 @@ export function flowNudge(pi: ExtensionAPI, read: typeof readNext): void {
 				return undefined;
 			}
 			try {
-				logNudge(event.session_id, next, key, state);
+				logNudge(session, next, key, state);
 			} catch (error) {
 				pi.logger.warn("flow-nudge: could not log the nudge", { error: String(error) });
 			}

@@ -67,7 +67,10 @@ function session(next: typeof readNext, sessionId = "s1") {
 			),
 		reset: (event: string) => handlers[event]({ type: event }, {}),
 		stop: (kind: "main" | "sub" = "main") =>
-			handlers.session_stop({ type: "session_stop", session_id: sessionId }, { cwd: dir, agent: { kind } }),
+			handlers.session_stop(
+				{ type: "session_stop", session_id: `provider-${sessionId}` },
+				{ cwd: dir, agent: { kind }, sessionManager: { getSessionId: () => sessionId } },
+			),
 		task: (input: object) => handlers.tool_call({ type: "tool_call", toolName: "task", input }, {}),
 	};
 }
