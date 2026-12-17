@@ -7,8 +7,8 @@
  * queueing, once asking "should I run pr-queue add?" (cross-model check, 2026-10-30). The skill's
  * chain was in its context; a stop hook that names the step and its command is not.
  *
- * Contribution mode is the checkout guard's: the expanded `/contribute` prompt, or reading the skill or
- * running its scripts. Nothing happens in subagents or when the step belongs to the user (the own-words
+ * A /contribute subject can prompt a start. After that, only the session that started or resumed the
+ * contribution gets nudged. Nothing happens in subagents or when the step belongs to the user (the own-words
  * sentence, a supervised open, a P2 decision), the bots, or no one. At most PER_STEP nudges for one step
  * and PER_SESSION per session, so a step the agent cannot do ends the session instead of looping; every
  * failure (python, git, parse) fails open with a log line.
@@ -24,7 +24,7 @@ import { appendFileSync, mkdirSync } from "node:fs";
 import { join, resolve } from "node:path";
 import type { ExtensionAPI } from "@oh-my-pi/pi-coding-agent";
 import { cacheDir } from "../skills/omp-contrib/charts/lib/config.mjs";
-import { COMMAND_MARKER, touchesSkill } from "./checkout-guard";
+import { COMMAND_MARKER } from "./checkout-guard";
 
 export const CONTRIB = resolve(import.meta.dir, "..", "skills", "omp-contrib", "scripts", "contrib");
 export const PER_STEP = 2;
@@ -40,17 +40,14 @@ export interface Next {
 	command?: string;
 	id?: string;
 	branch?: string;
-	started?: string;
 	pending_user?: string[];
 }
 
 export interface State {
 	/** The /contribute subject, when the command named one (a fix was asked for). */
 	subject: string | null;
-	/** Epoch ms of the session's first prompt. */
-	since: number;
-	/** Whether the agent ran `contrib start` in this session. */
-	started: boolean;
+	/** The ID returned by this session's last successful start or resume. */
+	id?: string;
 	perStep: Map<string, number>;
 	total: number;
 }
@@ -63,9 +60,9 @@ export function subjectOf(prompt: string): string | null {
 	return args;
 }
 
-/** Whether a bash command runs `contrib start`. */
-export function runsStart(command: string): boolean {
-	return /(^|[\s/])contrib(\s+--\S+(\s+(?!start\b)\S+)?)*\s+start\b/.test(command);
+/** Only start and resume can claim work. Confirm the ID against the CLI's session record at stop. */
+export function runsActivation(command: string): boolean {
+	return /(^|[\s/])contrib(?:\s+--(?:cwd|id)(?:=|\s+)(?:"[^"]*"|'[^']*'|\S+))*\s+(?:start|resume)\b/.test(command);
 }
 
 /** The text a bash command records with `contrib record own-words`, or null: none, or not a literal word. */
@@ -148,13 +145,8 @@ export function reviewerRefusal(input: Record<string, unknown>): string | null {
 	);
 }
 
-/**
- * The step to push the agent to, or null. A /contribute fix with no `contrib start` this session gets a
- * synthesized start step when `next` has nothing newer than the session.
- */
 export function stepFor(state: State, next: Next | null): Next | null {
-	const fresh = next?.started ? Date.parse(next.started) >= state.since - 60_000 : false;
-	if (state.subject && !state.started && !fresh && (!next || next.actor !== "agent")) {
+	if (state.subject && !state.id) {
 		return {
 			step: "start",
 			actor: "agent",
@@ -162,10 +154,11 @@ export function stepFor(state: State, next: Next | null): Next | null {
 			command: `${CONTRIB} start ${JSON.stringify(state.subject.slice(0, 200))}`,
 		};
 	}
-	return next && next.actor === "agent" ? next : null;
+	return state.id && next?.id === state.id && next.actor === "agent" ? next : null;
 }
 
 export function nudgeText(next: Next): string {
+	const cli = next.id ? `${CONTRIB} --id ${next.id}` : CONTRIB;
 	const lines = [
 		`omp-contrib: this contribution${next.id ? ` (${next.id})` : ""} is not finished.`,
 		`Next step: ${next.step}: ${next.why}.`,
@@ -181,11 +174,11 @@ export function nudgeText(next: Next): string {
 		);
 	}
 	lines.push(
-		"Continue with that step now, then run `contrib next` again. If the step does not apply because of what you " +
-			`found (a duplicate, not a bug, not omp's code), end the contribution with \`${CONTRIB} stop ` +
+		`Continue with that step now, then run \`${cli} next\` again. If the step does not apply because of what you ` +
+			`found (a duplicate, not a bug, not omp's code), end the contribution with \`${cli} stop ` +
 			'<duplicate|not-a-bug|not-omp|user-declined|other> --evidence "<what shows it>"`' +
 			(next.step === "start" ? " (after `contrib start`, which records what was asked)" : "") +
-			`; if the user asked to stop or pause, \`${CONTRIB} pause "<their reason>"\`, which keeps it for later and ` +
+			`; if the user asked to stop or pause, \`${cli} pause "<their reason>"\`, which keeps it for later and ` +
 			"ends this nudging.",
 	);
 	return lines.join("\n");
@@ -201,8 +194,12 @@ export function take(state: State, next: Next): string | null {
 	return key;
 }
 
-export function readNext(cwd: string): Next | null {
-	const out = Bun.spawnSync([CONTRIB, "--cwd", cwd, "next", "--json"], { stderr: "pipe", timeout: 20_000 });
+export function readNext(cwd: string, session: string): Next | null {
+	const out = Bun.spawnSync([CONTRIB, "--cwd", cwd, "next", "--owned", "--json"], {
+		env: { ...process.env, PI_SESSION_ID: session },
+		stderr: "pipe",
+		timeout: 20_000,
+	});
 	if (out.exitCode !== 0) throw new Error(`contrib next exited ${out.exitCode}: ${out.stderr.toString().slice(0, 400)}`);
 	return JSON.parse(out.stdout.toString()) as Next;
 }
@@ -215,18 +212,26 @@ function logNudge(session: string | undefined, next: Next, key: string, state: S
 }
 
 /** The extension with its `contrib next` reader injected (tests pass a fake). */
-export function flowNudge(pi: ExtensionAPI, read: (cwd: string) => Next | null): void {
-	let contribution = false;
-	const state: State = { subject: null, since: 0, started: false, perStep: new Map(), total: 0 };
+export function flowNudge(pi: ExtensionAPI, read: typeof readNext): void {
+	const state: State = { subject: null, perStep: new Map(), total: 0 };
 	// What the user wrote this session: a /contribute prompt's arguments (the rest is the command's own
 	// text, the own-words question included), any other prompt whole.
 	const userTexts: string[] = [];
 
+	const reset = () => {
+		state.subject = null;
+		state.id = undefined;
+		state.perStep.clear();
+		state.total = 0;
+		userTexts.length = 0;
+	};
+	pi.on("session_switch", reset);
+	pi.on("session_clear", reset);
+	pi.on("session_branch", reset);
 	pi.on("before_agent_start", (event) => {
-		if (!state.since) state.since = Date.now();
 		if (event.prompt.includes(COMMAND_MARKER)) {
-			contribution = true;
-			state.subject = subjectOf(event.prompt) ?? state.subject;
+			state.id = undefined;
+			state.subject = subjectOf(event.prompt);
 			userTexts.push(/<arguments>([\s\S]*?)<\/arguments>/.exec(event.prompt)?.[1] ?? "");
 		} else {
 			userTexts.push(event.prompt);
@@ -237,7 +242,6 @@ export function flowNudge(pi: ExtensionAPI, read: (cwd: string) => Next | null):
 	pi.on("tool_call", (event) => {
 		const input = (event.input ?? {}) as Record<string, unknown>;
 		if (event.toolName === "bash" && typeof input.command === "string") {
-			if (runsStart(input.command)) state.started = true;
 			const sentence = ownWordsArg(input.command);
 			const refusal = sentence === null ? null : ownWordsRefusal(sentence, userTexts);
 			if (refusal) {
@@ -252,21 +256,30 @@ export function flowNudge(pi: ExtensionAPI, read: (cwd: string) => Next | null):
 				return { block: true, reason: refusal };
 			}
 		}
-		if (!contribution) {
-			const probe = event.toolName === "read" ? [input.path] : event.toolName === "bash" ? [input.command, input.cwd] : [];
-			if (probe.some((p) => typeof p === "string" && touchesSkill(p))) contribution = true;
-		}
 		return undefined;
 	});
 
+	pi.on("tool_result", (event) => {
+		if (event.toolName !== "bash" || event.isError) return;
+		const command = event.input.command;
+		if (typeof command !== "string" || !runsActivation(command)) return;
+		for (const part of event.content) {
+			if (part.type !== "text") continue;
+			for (const match of part.text.matchAll(/^(?:(?:started|resumed) ([\w-]+) on \S+|([\w-]+): resumed)$/gm)) {
+				state.id = match[1] ?? match[2];
+				state.subject = null;
+			}
+		}
+	});
+
 	pi.on("session_stop", (event, ctx) => {
-		if (!contribution || ctx.agent?.kind === "sub") return undefined;
+		if ((!state.id && !state.subject) || ctx.agent?.kind === "sub") return undefined;
 		// The user's latest message (not the one that started the work) asks to stop or pause: their call,
 		// never nudged back into work. The nudge text offers `contrib pause` for the next stop.
 		const last = userTexts.length > 1 ? userTexts[userTexts.length - 1] : "";
 		if (last.length < 400 && STOP_ASK.test(last)) return undefined;
 		try {
-			const next = stepFor(state, read(ctx.cwd));
+			const next = stepFor(state, state.id ? read(ctx.cwd, event.session_id) : null);
 			if (!next) return undefined;
 			const key = take(state, next);
 			if (!key) {
