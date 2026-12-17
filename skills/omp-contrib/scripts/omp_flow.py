@@ -9,8 +9,8 @@ chain before it is done.
 
 Records are local, never pushed: one JSON file per contribution under the clone's shared git dir
 (`<git common dir>/omp-contrib/<id>.json`), so every worktree and later session sees them; `active`
-names the contribution in progress. Precheck results sit beside them per branch (`prechecks/`), like
-review-stamp's `omp-reviews/`.
+names the active contribution outside omp, `active-<hash>` inside a session. Precheck results sit
+beside them per branch (`prechecks/`), like review-stamp's `omp-reviews/`.
 """
 import datetime
 import hashlib
@@ -19,6 +19,7 @@ import os
 import re
 import shlex
 import subprocess
+import tempfile
 import time
 
 import omp_config
@@ -129,20 +130,31 @@ def save(repo, rec):
     return rec
 
 
+def active_key():
+    session = os.environ.get("PI_SESSION_ID")
+    return "active-" + sha256(session) if session else "active"
+
+
 def get_active(repo):
+    d, key = store_dir(repo), active_key()
     try:
-        with open(os.path.join(store_dir(repo), "active")) as f:
-            ident = f.read().strip()
+        ident = read_text(os.path.join(d, key)).strip()
+        # Another session may have resumed this contribution since we started it.
+        if key != "active" and read_text(os.path.join(d, "owner-" + ident)).strip() != key:
+            return None
     except OSError:
         return None
     return next((r for r in load_all(repo) if r["id"] == ident), None)
 
 
 def set_active(repo, ident):
-    d = store_dir(repo)
+    d, key = store_dir(repo), active_key()
     os.makedirs(d, exist_ok=True)
-    with open(os.path.join(d, "active"), "w") as f:
-        f.write(ident + "\n")
+    # Keep ownership separate from the record: saving an older step must not undo a handoff.
+    for name, value in (("owner-" + ident, key), (key, ident)):
+        with tempfile.NamedTemporaryFile(mode="w", dir=d, delete=False) as f:
+            f.write(value + "\n")
+        os.replace(f.name, os.path.join(d, name))
 
 
 def by_branch(repo, branch):
@@ -519,12 +531,13 @@ def next_step(repo, rec, manifest=None, cwd=None):
         return step("none", "none", "no contribution in progress in this clone",
                     f"{contrib} start \"<what omp got wrong, in a sentence>\"")
     base = {"id": rec["id"], "branch": rec["branch"], "subject": rec.get("subject"), "started": rec.get("started")}
+    contrib = f"{contrib} --id {rec['id']}"
     if rec.get("stop"):
         s = rec["stop"]
         return {**base, **step("stopped", "stopped", f"ended: {s['reason']} ({s['evidence']})")}
     if rec.get("pause"):
         return {**base, **step("paused", "user", f"paused: {rec['pause']['reason']}; resume with /contribute or by "
-                               "asking", f"{script('contrib')} resume")}
+                               "asking", f"{contrib} resume")}
     f = facts(repo, rec, manifest)
     pending = []
     if not rec["own_words"]:
@@ -541,7 +554,7 @@ def next_step(repo, rec, manifest=None, cwd=None):
     wt_path = os.path.join(cfg.worktrees, rec["branch"].split("/", 1)[-1])
     if not rec.get("subject"):
         return ret("start", "agent", "the contribution has no subject recorded",
-                   f"{contrib} start \"<what omp got wrong, in a sentence>\" --branch {rec['branch']}")
+                   f"{script('contrib')} start \"<what omp got wrong, in a sentence>\" --branch {rec['branch']}")
     if not rec.get("dup_scan"):
         return ret("dup-scan", "agent", "the duplicate scan comes first, before reading code for a fix "
                    f"(references/duplicates.md: merged fixes on {MAIN}, open and closed PRs, issues)",

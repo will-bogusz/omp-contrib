@@ -219,6 +219,26 @@ class ContribTest(unittest.TestCase):
         self.contrib("stop", "not-omp", "--evidence", "the bug is in tar")
         self.assertEqual(self.next()["actor"], "stopped")
 
+    def test_owned_next_never_follows_a_branch_or_another_sessions_active_record(self):
+        def owned(cwd):
+            return json.loads(self.contrib("next", "--owned", "--json", cwd=cwd).stdout)
+
+        os.environ.pop("PI_SESSION_ID", None)
+        self.contrib("start", "manual")
+        self.assertEqual(owned(self.repo)["actor"], "none")
+        os.environ["PI_SESSION_ID"] = "one"
+        self.contrib("start", "first")
+        wt = self.worktree("me/first")
+        os.environ["PI_SESSION_ID"] = "two"
+        self.assertEqual(self.next(cwd=wt)["id"], "first")
+        self.assertEqual(owned(wt)["actor"], "none")
+        self.contrib("start", "second")
+        self.assertEqual(owned(wt)["id"], "second")
+        os.environ["PI_SESSION_ID"] = "one"
+        self.assertEqual(self.next()["id"], "first")
+        os.environ.pop("PI_SESSION_ID")
+        self.assertEqual(self.next()["id"], "manual")
+
     def test_the_active_contribution_follows_a_worktree_named_differently(self):
         self.contrib("start", "binary pipe output mojibake")
         wt = self.worktree("me/pipe-bytes")

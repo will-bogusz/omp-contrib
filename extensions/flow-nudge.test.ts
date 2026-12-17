@@ -5,6 +5,7 @@ import * as path from "node:path";
 import type { ExtensionAPI } from "@oh-my-pi/pi-coding-agent";
 import { COMMAND_MARKER } from "./checkout-guard";
 import {
+	CONTRIB,
 	flowNudge,
 	type Next,
 	ownWordsArg,
@@ -12,7 +13,7 @@ import {
 	PER_STEP,
 	readNext,
 	reviewerRefusal,
-	runsStart,
+	runsActivation,
 	subjectOf,
 } from "./flow-nudge";
 
@@ -46,7 +47,7 @@ type Handler = (event: object, ctx: object) => Result;
 const agentStep: Next = { step: "review", actor: "agent", why: "one reviewer", command: "task reviewer", id: "x" };
 
 /** The extension wired to a fake ExtensionAPI and a fake `contrib next`. */
-function session(next: () => Next | null) {
+function session(next: typeof readNext, sessionId = "s1") {
 	const handlers: Record<string, Handler> = {};
 	const api = {
 		on: (name: string, h: Handler) => {
@@ -54,13 +55,22 @@ function session(next: () => Next | null) {
 		},
 		logger: { info: () => {}, warn: () => {}, debug: () => {} },
 	} as unknown as ExtensionAPI;
-	flowNudge(api, () => next());
+	flowNudge(api, next);
 	return {
 		prompt: (prompt: string) => handlers.before_agent_start({ type: "before_agent_start", prompt }, {}),
 		bash: (command: string) => handlers.tool_call({ type: "tool_call", toolName: "bash", input: { command } }, {}),
 		read: (p: string) => handlers.tool_call({ type: "tool_call", toolName: "read", input: { path: p } }, {}),
+		result: (command = "contrib start x", text = "started x on me/x", isError = false) =>
+			handlers.tool_result(
+				{ type: "tool_result", toolName: "bash", input: { command }, content: [{ type: "text", text }], isError },
+				{},
+			),
+		reset: (event: string) => handlers[event]({ type: event }, {}),
 		stop: (kind: "main" | "sub" = "main") =>
-			handlers.session_stop({ type: "session_stop", session_id: "s1" }, { cwd: dir, agent: { kind } }),
+			handlers.session_stop(
+				{ type: "session_stop", session_id: `provider-${sessionId}` },
+				{ cwd: dir, agent: { kind }, sessionManager: { getSessionId: () => sessionId } },
+			),
 		task: (input: object) => handlers.tool_call({ type: "tool_call", toolName: "task", input }, {}),
 	};
 }
@@ -74,11 +84,11 @@ describe("helpers", () => {
 		expect(subjectOf(contribute("setup"))).toBeNull();
 	});
 
-	test("runsStart: the script by any path, with global flags", () => {
-		expect(runsStart('skill://omp-contrib/scripts/contrib start "x"')).toBe(true);
-		expect(runsStart("/a/b/contrib --cwd /w start x")).toBe(true);
-		expect(runsStart("contrib next --json")).toBe(false);
-		expect(runsStart("echo contributor started")).toBe(false);
+	test("start or resume by any path, with global flags", () => {
+		expect(runsActivation('skill://omp-contrib/scripts/contrib start "x"')).toBe(true);
+		expect(runsActivation('/a/b/contrib --cwd "/my repo" --id x resume')).toBe(true);
+		expect(runsActivation("contrib next --json")).toBe(false);
+		expect(runsActivation("echo contributor started")).toBe(false);
 	});
 });
 
@@ -89,9 +99,36 @@ describe("nudge", () => {
 		expect(s.stop()).toBeUndefined();
 	});
 
+	test("skill reads, status checks, setup and failed starts cannot adopt another session's work", () => {
+		let reads = 0;
+		const s = session(() => {
+			reads++;
+			return agentStep;
+		});
+		s.read("skill://omp-contrib");
+		s.bash("contrib next --json");
+		s.result("contrib start x", "started x on me/x", true);
+		expect(s.stop()).toBeUndefined();
+		s.prompt(contribute("setup"));
+		expect(s.stop()).toBeUndefined();
+		expect(reads).toBe(0);
+	});
+
+	test("ignore a mismatched ID and forget the binding when the session changes", () => {
+		for (const event of ["session_switch", "session_clear", "session_branch"]) {
+			const s = session(() => agentStep);
+			s.result("contrib start other", "started other on me/other");
+			expect(s.stop()).toBeUndefined();
+			s.result("contrib --id x resume", "x: resumed");
+			expect(s.stop()?.additionalContext).toContain("--id x next");
+			s.reset(event);
+			expect(s.stop()).toBeUndefined();
+		}
+	});
+
 	test("an agent step continues the session with its command; capped per step", () => {
 		const s = session(() => agentStep);
-		s.read("skill://omp-contrib");
+		s.result();
 		const first = s.stop();
 		expect(first?.continue).toBe(true);
 		expect(first?.additionalContext).toContain("Next step: review: one reviewer.");
@@ -104,7 +141,7 @@ describe("nudge", () => {
 	test("capped per session across steps", () => {
 		let n = 0;
 		const s = session(() => ({ ...agentStep, step: `s${n++}` }));
-		s.read("skill://omp-contrib");
+		s.result();
 		const results = Array.from({ length: PER_SESSION + 2 }, () => s.stop());
 		expect(results.filter((r) => r?.continue).length).toBe(PER_SESSION);
 	});
@@ -112,29 +149,29 @@ describe("nudge", () => {
 	test("never for the user's, the bots' or a finished step, nor in subagents", () => {
 		for (const actor of ["user", "wait", "done", "stopped", "none"] as const) {
 			const s = session(() => ({ ...agentStep, actor }));
-			s.read("skill://omp-contrib");
+			s.result();
 			expect(s.stop()).toBeUndefined();
 		}
 		const s = session(() => agentStep);
-		s.read("skill://omp-contrib");
+		s.result();
 		expect(s.stop("sub")).toBeUndefined();
 	});
 
 	test("a /contribute fix with no contrib start is pushed to start it, then follows next", () => {
-		const s = session(() => ({ step: "none", actor: "none", why: "nothing in progress" }));
+		const s = session(() => agentStep);
 		s.prompt(contribute("binary output turns the job widget into mojibake"));
 		const r = s.stop();
 		expect(r?.additionalContext).toContain("Next step: start:");
 		expect(r?.additionalContext).toContain('start "binary output turns the job widget into mojibake"');
-		s.bash('contrib start "binary output"');
-		expect(s.stop()).toBeUndefined();
+		s.result('contrib start "binary output"', "resumed x on me/x");
+		expect(s.stop()?.additionalContext).toContain("Next step: review:");
 	});
 
 	test("fails open when contrib next fails", () => {
 		const s = session(() => {
 			throw new Error("python missing");
 		});
-		s.read("skill://omp-contrib");
+		s.result();
 		expect(s.stop()).toBeUndefined();
 	});
 
@@ -150,14 +187,27 @@ describe("nudge", () => {
 });
 
 describe("contrib next", () => {
-	test("the real script answers in the shape the extension reads", async () => {
+	test("two sessions in one clone follow their own steps until an explicit handoff", async () => {
 		const repo = path.join(dir, "clone");
-		await fs.mkdir(repo, { recursive: true });
+		await fs.mkdir(path.join(repo, "packages", "coding-agent"), { recursive: true });
 		expect(Bun.spawnSync(["git", "init", "-q", repo]).exitCode).toBe(0);
-		const next = readNext(repo);
-		expect(next?.actor).toBe("none");
-		expect(next?.step).toBe("none");
-	});
+		function run(id: string, ...args: string[]) {
+			const result = Bun.spawnSync([CONTRIB, "--cwd", repo, ...args], {
+				env: { ...process.env, PI_SESSION_ID: id },
+			});
+			expect(result.exitCode).toBe(0);
+			return result.stdout.toString();
+		}
+		const a = session(readNext, "a");
+		const b = session(readNext, "b");
+		a.result("contrib start first", run("a", "start", "first"));
+		b.result("contrib start second", run("b", "start", "second"));
+		expect(a.stop()?.additionalContext).toContain("--id first record dup-scan");
+		expect(b.stop()?.additionalContext).toContain("--id second record dup-scan");
+		b.result("contrib --id first resume", run("b", "--id", "first", "resume"));
+		expect(a.stop()).toBeUndefined();
+		expect(b.stop()?.additionalContext).toContain("--id first pause");
+	}, 30_000);
 });
 
 describe("own words", () => {

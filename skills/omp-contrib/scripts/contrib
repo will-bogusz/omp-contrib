@@ -29,15 +29,16 @@ usage: contrib [--cwd DIR] [--id ID] COMMAND ...
   pause ["REASON"]
                  the user asked to stop or pause for now: `next` hands the step to them (nothing is
                  ended) until a later `start`, `record`, `body` or `resume`
-  resume         lift a pause
-  next [--json] [--manifest FILE]
+  resume         lift a pause and make this contribution active in the current session
+  next [--json] [--manifest FILE] [--owned]
                  the single next required step: why, the exact command, and who acts
                  (agent | user | wait | done | stopped | none)
+                 --owned: only the current omp session's active contribution, even in a worktree
   status [--json] [--all]
                  what is recorded and derived (worktree, commits, review stamp, precheck, queue)
 
 Records are local, never pushed: <git common dir>/omp-contrib/. The contribution acted on is --id,
-else the one on the current worktree's branch, else the active one (the last `start`). `pr-queue
+else the one on the current worktree's branch, else the last `start` or `resume` in this session. `pr-queue
 add` refuses until `next` reaches the queue step.
 """
 import argparse
@@ -92,6 +93,7 @@ def main(argv):
     p.add_argument("--evidence", required=True)
     p = sub.add_parser("next")
     p.add_argument("--json", action="store_true")
+    p.add_argument("--owned", action="store_true")
     p.add_argument("--manifest")
     p = sub.add_parser("status")
     p.add_argument("--json", action="store_true")
@@ -114,9 +116,20 @@ def main(argv):
         print(omp_flow.render(omp_flow.next_step(repo, rec)))
         return
 
-    repo, rec = omp_flow.resolve(cwd, args.id)
+    owned = args.command == "next" and args.owned
+    if owned:
+        # A stop hook must never adopt a branch or suggest starting an unrelated worktree.
+        repo = omp_flow.clone_of(cwd)
+        rec = omp_flow.get_active(repo) if os.environ.get("PI_SESSION_ID") else None
+        if args.id and rec and args.id != rec["id"]:
+            rec = None
+    else:
+        repo, rec = omp_flow.resolve(cwd, args.id)
     if args.command == "next":
-        nxt = omp_flow.next_step(repo, rec, args.manifest)
+        if owned and not rec:
+            nxt = omp_flow.step("none", "none", "no contribution owned by this session")
+        else:
+            nxt = omp_flow.next_step(repo, rec, args.manifest)
         print(json.dumps(nxt, indent=1) if args.json else omp_flow.render(nxt))
         return
     if args.command == "status":
@@ -138,6 +151,7 @@ def main(argv):
         return
     omp_flow.resume(repo, rec)
     if args.command == "resume":
+        omp_flow.set_active(repo, rec["id"])
         print(f"{rec['id']}: resumed")
         print(omp_flow.render(omp_flow.next_step(repo, rec)))
         return
