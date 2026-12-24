@@ -17,8 +17,8 @@
  * contributor wrote, never a generated one, and Haiku 5.5 recorded the user's sentence merged with its
  * own restatement of the bug, recapitalized (2026-11-01). A sentence that is not the user's answer
  * (`ownWordsRefusal`) is refused; one the command does not spell out literally (a `$(…)`, a heredoc)
- * is let through. And a `task` that carries the review brief runs as the `reviewer`
- * agent (`reviewerRefusal`).
+ * is let through. What the user typed into an `ask` form counts as an answer (`typedAnswers`). And a
+ * `task` that carries the review brief runs as the `reviewer` agent (`reviewerRefusal`).
  */
 import { appendFileSync, mkdirSync } from "node:fs";
 import { join, resolve } from "node:path";
@@ -98,15 +98,77 @@ export function ownWordsArg(command: string): string | null {
 	return quote || !word.trim() ? null : word;
 }
 
+/** A named reference that could stand for a letter (`&szlig;`): the form's text cannot be compared, so no answer counts. */
+const LETTER_REF = /&(?!(?:amp|apos|gt|hellip|ldquo|lsquo|lt|mdash|nbsp|ndash|quot|rdquo|rsquo);)[a-zA-Z]/;
+
+/** Unaccented letters and digits only, so an entity, tag or punctuation in the form cannot hide a match. */
+const letters = (text: string) =>
+	text
+		.replace(/&#(x[\da-f]+|\d+);?/gi, (_ref, code: string) => {
+			const point = Number(`0${code}`);
+			return point <= 0x10ffff ? String.fromCodePoint(point) : "";
+		})
+		.replace(/&\w+;/g, "")
+		.normalize("NFD")
+		.replace(/[^\p{L}\p{N}]/gu, "")
+		.toLowerCase();
+
+/** Text the user typed into a form, and the form's own text as `letters`, with and without its tags. */
+type TypedAnswer = { text: string; form: string[] };
+
+/**
+ * What the user typed into an `ask` form. The agent writes the form, so its own text never counts: not
+ * a field it prefilled (edited or not), a choice, or the values a timeout submitted. `ownWordsRefusal`
+ * also refuses a sentence the form already spells out.
+ */
+export function typedAnswers(html: unknown, details: unknown): TypedAnswer[] {
+	const result = details as { timedOut?: boolean; answers?: { name?: string; answer?: unknown }[] } | undefined;
+	if (typeof html !== "string" || LETTER_REF.test(html) || result?.timedOut || !Array.isArray(result?.answers)) return [];
+	const empty = new Set<string>();
+	const other = new Set<string>();
+	let textarea = "";
+	new HTMLRewriter()
+		.on("textarea", {
+			element(field) {
+				textarea = field.getAttribute("name") ?? "";
+				empty.add(textarea);
+			},
+			text(chunk) {
+				if (chunk.text.trim()) other.add(textarea);
+			},
+		})
+		.on("input", {
+			element(field) {
+				const text = (field.getAttribute("type") ?? "text").toLowerCase() === "text";
+				(text && !field.getAttribute("value")?.trim() ? empty : other).add(field.getAttribute("name") ?? "");
+			},
+		})
+		.on("select, card", {
+			element(field) {
+				other.add(field.getAttribute("name") ?? "");
+			},
+		})
+		.transform(html);
+	const written = [letters(html), letters(html.replace(/<[^>]*>/g, ""))];
+	return result.answers.flatMap(({ name = "", answer }) =>
+		typeof answer === "string" && empty.has(name) && !other.has(name) ? [{ text: answer, form: written }] : [],
+	);
+}
+
 /**
  * Why recording `sentence` as the user's own words is refused, or null when it is theirs. Their first message
  * reports the problem; a sentence from it counts only after "in my words" or "own words" there, since the
  * report is not an answer to the question (GPT-6.1 Sol recorded a plain bug report, 2026-11-01). Any later
- * message counts whole: it is where the answer to the question arrives.
+ * message counts whole, and so does a form answer: it is where the answer to the question arrives.
  */
-export function ownWordsRefusal(sentence: string, userTexts: string[]): string | null {
+export function ownWordsRefusal(sentence: string, userTexts: string[], formTexts: TypedAnswer[] = []): string | null {
 	const want = sentence.replace(/\s+/g, " ").trim();
 	if (!want || userTexts.length === 0) return null;
+	const key = letters(want);
+	const typed = formTexts.some(
+		({ text, form }) => text.replace(/\s+/g, " ").includes(want) && !form.some((written) => written.includes(key)),
+	);
+	if (typed) return null;
 	const holds = userTexts.some((raw, i) => {
 		const text = raw.replace(/\s+/g, " ");
 		const at = text.indexOf(want);
@@ -117,9 +179,9 @@ export function ownWordsRefusal(sentence: string, userTexts: string[]): string |
 	return [
 		"omp-contrib: the own-words sentence is the user's answer to the own-words question, exactly as they wrote it",
 		"(upstream CONTRIBUTING.md; AGENTS.md: never generate a substitute). This text is not that: it is in none of",
-		"their messages, or only in their report of the problem. Ask them once: \"In a sentence, in your words: what",
-		"should change, and why does it matter to you? It goes first in the PR, verbatim.\" and stop for their answer;",
-		"keep working on the steps that do not need it.",
+		"their messages or typed form answers, or only in their report of the problem. Ask them once: \"In a sentence,",
+		"in your words: what should change, and why does it matter to you? It goes first in the PR, verbatim.\" and stop",
+		"for their answer; keep working on the steps that do not need it.",
 	].join(" ");
 }
 
@@ -221,6 +283,8 @@ export function flowNudge(pi: ExtensionAPI, read: (cwd: string) => Next | null):
 	// What the user wrote this session: a /contribute prompt's arguments (the rest is the command's own
 	// text, the own-words question included), any other prompt whole.
 	const userTexts: string[] = [];
+	// Kept apart from the messages: the stop check reads the latest message, not a form answer.
+	const formTexts: TypedAnswer[] = [];
 
 	pi.on("before_agent_start", (event) => {
 		if (!state.since) state.since = Date.now();
@@ -234,12 +298,23 @@ export function flowNudge(pi: ExtensionAPI, read: (cwd: string) => Next | null):
 		return undefined;
 	});
 
+	pi.on("tool_result", (event) => {
+		if (event.toolName === "ask" && !event.isError) formTexts.push(...typedAnswers(event.input.html, event.details));
+	});
+	// An answer counts only in the session it was typed in.
+	const forgetForms = () => {
+		formTexts.length = 0;
+	};
+	pi.on("session_switch", forgetForms);
+	pi.on("session_clear", forgetForms);
+	pi.on("session_branch", forgetForms);
+
 	pi.on("tool_call", (event) => {
 		const input = (event.input ?? {}) as Record<string, unknown>;
 		if (event.toolName === "bash" && typeof input.command === "string") {
 			if (runsStart(input.command)) state.started = true;
 			const sentence = ownWordsArg(input.command);
-			const refusal = sentence === null ? null : ownWordsRefusal(sentence, userTexts);
+			const refusal = sentence === null ? null : ownWordsRefusal(sentence, userTexts, formTexts);
 			if (refusal) {
 				pi.logger.info("flow-nudge: refused an own-words sentence not in the user's messages");
 				return { block: true, reason: refusal };

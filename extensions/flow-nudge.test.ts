@@ -50,13 +50,31 @@ function session(next: () => Next | null) {
 	const handlers: Record<string, Handler> = {};
 	const api = {
 		on: (name: string, h: Handler) => {
-			handlers[name] = h;
+			// Like omp, run every handler registered for an event.
+			const earlier = handlers[name];
+			handlers[name] = (event, ctx) => {
+				const result = earlier?.(event, ctx);
+				return h(event, ctx) ?? result;
+			};
 		},
 		logger: { info: () => {}, warn: () => {}, debug: () => {} },
 	} as unknown as ExtensionAPI;
 	flowNudge(api, () => next());
 	return {
 		prompt: (prompt: string) => handlers.before_agent_start({ type: "before_agent_start", prompt }, {}),
+		ask: (html: string, answer: string, details: object = {}, isError = false) =>
+			handlers.tool_result(
+				{
+					type: "tool_result",
+					toolName: "ask",
+					input: { html },
+					content: [],
+					details: { answers: [{ name: "why", question: "Why?", answer }], ...details },
+					isError,
+				},
+				{},
+			),
+		emit: (event: string) => handlers[event]({ type: event }, {}),
 		bash: (command: string) => handlers.tool_call({ type: "tool_call", toolName: "bash", input: { command } }, {}),
 		read: (p: string) => handlers.tool_call({ type: "tool_call", toolName: "read", input: { path: p } }, {}),
 		stop: (kind: "main" | "sub" = "main") =>
@@ -197,6 +215,85 @@ describe("own words", () => {
 		expect(s.bash(`contrib record own-words "${report}."`)?.block).toBe(true);
 		s.prompt(answer);
 		expect(s.bash(`contrib record own-words "${answer}"`)).toBeUndefined();
+	});
+
+	const typed = "Garbage in the widget hid that my job had stopped, so don't show binary.";
+	const record = `contrib record own-words "${typed}"`;
+	const form = (field: string) => `<form><p>The widget prints raw bytes &amp; stalls.</p><label>Why? ${field}</label></form>`;
+
+	test.each([
+		["textarea", '<textarea name="why" rows="3"></textarea>'],
+		["text input", '<input type="text" name="why" placeholder="one sentence">'],
+		["input without a type", '<input name="why" value="">'],
+	])("a sentence typed into an empty %s is the user's", (_kind, field) => {
+		const s = session(() => null);
+		s.prompt(contribute("the job widget shows mojibake"));
+		expect(s.bash(record)?.block).toBe(true);
+		s.ask(form(field), typed);
+		expect(s.bash(record)).toBeUndefined();
+		expect(s.bash(`contrib record own-words "${typed.replace("Garbage", "Mojibake")}"`)?.block).toBe(true);
+	});
+
+	test.each([
+		["prefilled and edited", '<textarea name="why">Garbage in the widget hid it.</textarea>'],
+		["prefilled input", '<input name="why" value="Garbage in the widget hid it.">'],
+		["checkbox", '<input type="checkbox" name="why" value="a">'],
+		["radio sharing the field's name", '<input type="radio" name="why" value="a"><textarea name="why"></textarea>'],
+		["select", '<select name="why"><option>a</option></select>'],
+		["field of another name", '<textarea name="other"></textarea>'],
+		[
+			"suggested in the form, marked up",
+			'Such as: garbage in the <b>widget</b> hid that my job had stopped, so don&#39;t show binary. <textarea name="why"></textarea>',
+		],
+		["suggested in the placeholder", `<textarea name="why" placeholder="${typed}"></textarea>`],
+		[
+			"suggested with letters as character references",
+			`${typed.replace("binary", "bin&#97;r&#x79;")} <textarea name="why"></textarea>`,
+		],
+		["deck card", '<booldeck><card name="why">Proceed?</card><input name="why"></booldeck>'],
+	])("a form answer the agent could have written is refused: %s", (_kind, field) => {
+		const s = session(() => null);
+		s.prompt(contribute("the job widget shows mojibake"));
+		s.ask(form(field), typed);
+		expect(s.bash(record)?.block).toBe(true);
+	});
+
+	test("a suggestion spelled with a named letter reference is refused", () => {
+		const s = session(() => null);
+		s.prompt(contribute("the job widget shows mojibake"));
+		s.ask(form('Die Stra&szlig;e muss sichtbar bleiben. <textarea name="why"></textarea>'), "Die Straße muss sichtbar bleiben.");
+		expect(s.bash('contrib record own-words "Die Straße muss sichtbar bleiben."')?.block).toBe(true);
+	});
+
+	test("in an answer that repeats the form, only the user's own sentence counts", () => {
+		const s = session(() => null);
+		s.prompt(contribute("the job widget shows mojibake"));
+		const added = "I lost an hour to that.";
+		s.ask(form(`${typed} <textarea name="why"></textarea>`), `${typed} ${added}`);
+		expect(s.bash(record)?.block).toBe(true);
+		expect(s.bash(`contrib record own-words "${added}"`)).toBeUndefined();
+	});
+
+	test("a timed-out or failed form records nothing, and an answer does not replace a request to stop", () => {
+		const empty = form('<textarea name="why"></textarea>');
+		const s = session(() => agentStep);
+		s.prompt(contribute("the job widget shows mojibake"));
+		s.ask(empty, typed, { timedOut: true });
+		s.ask(empty, typed, {}, true);
+		expect(s.bash(record)?.block).toBe(true);
+		s.prompt("stop here for now");
+		s.ask(empty, typed);
+		expect(s.stop()).toBeUndefined();
+	});
+
+	test.each(["session_switch", "session_clear", "session_branch"])("a form answer does not outlive %s", (event) => {
+		const s = session(() => null);
+		s.prompt(contribute("the job widget shows mojibake"));
+		s.ask(form('<textarea name="why"></textarea>'), typed);
+		expect(s.bash(record)).toBeUndefined();
+		s.emit(event);
+		s.prompt(contribute("the job widget shows mojibake"));
+		expect(s.bash(record)?.block).toBe(true);
 	});
 });
 
