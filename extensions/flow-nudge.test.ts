@@ -50,7 +50,12 @@ function session(next: () => Next | null) {
 	const handlers: Record<string, Handler> = {};
 	const api = {
 		on: (name: string, h: Handler) => {
-			handlers[name] = h;
+			// Like omp, run every handler registered for an event.
+			const earlier = handlers[name];
+			handlers[name] = (event, ctx) => {
+				const result = earlier?.(event, ctx);
+				return h(event, ctx) ?? result;
+			};
 		},
 		logger: { info: () => {}, warn: () => {}, debug: () => {} },
 	} as unknown as ExtensionAPI;
@@ -69,6 +74,7 @@ function session(next: () => Next | null) {
 				},
 				{},
 			),
+		emit: (event: string) => handlers[event]({ type: event }, {}),
 		bash: (command: string) => handlers.tool_call({ type: "tool_call", toolName: "bash", input: { command } }, {}),
 		read: (p: string) => handlers.tool_call({ type: "tool_call", toolName: "read", input: { path: p } }, {}),
 		stop: (kind: "main" | "sub" = "main") =>
@@ -278,6 +284,16 @@ describe("own words", () => {
 		s.prompt("stop here for now");
 		s.ask(empty, typed);
 		expect(s.stop()).toBeUndefined();
+	});
+
+	test.each(["session_switch", "session_clear", "session_branch"])("a form answer does not outlive %s", (event) => {
+		const s = session(() => null);
+		s.prompt(contribute("the job widget shows mojibake"));
+		s.ask(form('<textarea name="why"></textarea>'), typed);
+		expect(s.bash(record)).toBeUndefined();
+		s.emit(event);
+		s.prompt(contribute("the job widget shows mojibake"));
+		expect(s.bash(record)?.block).toBe(true);
 	});
 });
 

@@ -298,6 +298,17 @@ export function flowNudge(pi: ExtensionAPI, read: (cwd: string) => Next | null):
 		return undefined;
 	});
 
+	pi.on("tool_result", (event) => {
+		if (event.toolName === "ask" && !event.isError) formTexts.push(...typedAnswers(event.input.html, event.details));
+	});
+	// An answer counts only in the session it was typed in.
+	const forgetForms = () => {
+		formTexts.length = 0;
+	};
+	pi.on("session_switch", forgetForms);
+	pi.on("session_clear", forgetForms);
+	pi.on("session_branch", forgetForms);
+
 	pi.on("tool_call", (event) => {
 		const input = (event.input ?? {}) as Record<string, unknown>;
 		if (event.toolName === "bash" && typeof input.command === "string") {
@@ -321,10 +332,6 @@ export function flowNudge(pi: ExtensionAPI, read: (cwd: string) => Next | null):
 			if (probe.some((p) => typeof p === "string" && touchesSkill(p))) contribution = true;
 		}
 		return undefined;
-	});
-
-	pi.on("tool_result", (event) => {
-		if (event.toolName === "ask" && !event.isError) formTexts.push(...typedAnswers(event.input.html, event.details));
 	});
 
 	pi.on("session_stop", (event, ctx) => {
